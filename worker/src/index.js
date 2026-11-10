@@ -137,6 +137,17 @@ async function rulesOf(env, u) {
 
 const domainOf = (addr) => String(addr || "").toLowerCase().split("@")[1] || "";
 
+function ruleLine(r) {
+  const used = r.used ? ` Used ${r.used} time${r.used > 1 ? "s" : ""}.` : " Not used yet.";
+  const note = r.notify === 0 ? " I forward these without telling you." : "";
+  return `⚙️ Forward ${esc(describeRule(r))} to <b>${esc(r.to_addr)}</b>.${used}${note}`;
+}
+
+function ruleButtons(r) {
+  const toggle = r.notify === 0 ? { text: "🔔 Tell me each time", callback_data: `wn:${r.id}:1` } : { text: "🔕 Stop telling me", callback_data: `wn:${r.id}:0` };
+  return [[toggle, { text: "Delete", callback_data: `wd:${r.id}` }]];
+}
+
 function describeRule(r) {
   if (r.kind === "sender") return `every email from ${r.match}`;
   if (r.kind === "domain") return `everything from @${r.match}`;
@@ -160,8 +171,9 @@ async function matchRules(u, rules, msg, sender, verdict) {
 }
 
 // Sent from the inbox it came to, or from the person's first connected Gmail
-// when that inbox cannot send (iCloud). A quiet note says what went; a failure
-// is loud, so nothing is lost silently.
+// when that inbox cannot send (iCloud). A quiet note says what went, unless
+// the person turned it off for this rule (decision 19); a failure is always
+// loud, so nothing is lost silently.
 async function forwardByRule(env, u, account, accounts, inbox, msg, rule) {
   try {
     const via = account.kind === "gmail" ? account : accounts.find((a) => a.kind === "gmail" && a.enc_token);
@@ -172,7 +184,7 @@ async function forwardByRule(env, u, account, accounts, inbox, msg, rule) {
     const out = via.id === account.id ? inbox : await gmail.open(env, via);
     await out.sendMime(fwd.mime);
     await run(env, "UPDATE rules SET used = used + 1, last_used_ms = ? WHERE id = ?", now(), rule.id);
-    await tg.send(env, u.chatId, `↪️ Forwarded <b>${esc(msg.subject)}</b> to ${esc(rule.to_addr)} (your rule: ${esc(describeRule(rule))}).`, undefined, { quiet: true });
+    if (rule.notify !== 0) await tg.send(env, u.chatId, `↪️ Forwarded <b>${esc(msg.subject)}</b> to ${esc(rule.to_addr)} (your rule: ${esc(describeRule(rule))}).`, undefined, { quiet: true });
   } catch (e) {
     await tg.send(env, u.chatId, `⚠️ Your rule could not forward <b>${esc(msg.subject)}</b> to ${esc(rule.to_addr)} (${esc(String(e.message || e).slice(0, 200))}). Forward it yourself.`);
   }
@@ -475,6 +487,17 @@ async function onCallback(env, u, cb) {
 
   if (kind === "r" || kind === "f" || kind === "w") return startDraft(env, u, cb, kind, arg, cb.data.split(":").slice(2).join(":"));
   if (kind === "ws") return ruleScope(env, u, cb, arg);
+  if (kind === "wn") {
+    const notify = cb.data.split(":")[2] === "1" ? 1 : 0;
+    await run(env, "UPDATE rules SET notify = ? WHERE id = ? AND user_id = ?", notify, Number(arg), u.user.id);
+    const rule = (await rulesOf(env, u)).find((r) => r.id === Number(arg));
+    if (!rule) {
+      await tg.edit(env, chatId, msgId, `${original}\n\nAlready gone.`);
+      return tg.answer(env, cb.id, "Gone");
+    }
+    await tg.edit(env, chatId, msgId, ruleLine(rule), ruleButtons(rule));
+    return tg.answer(env, cb.id, notify ? "I will tell you each time" : "I will forward these quietly");
+  }
   if (kind === "wd") {
     const gone = await run(env, "DELETE FROM rules WHERE id = ? AND user_id = ?", Number(arg), u.user.id);
     await tg.edit(env, chatId, msgId, gone.meta.changes ? `${original}\n\n<b>Deleted.</b>` : `${original}\n\nAlready gone.`);
@@ -843,10 +866,7 @@ async function onMessage(env, u, m) {
   if (cmd === "/rules") {
     const rules = await rulesOf(env, u);
     if (!rules.length) return tg.send(env, chatId, "No rules yet. Tap ⚙️ Rule on an alert, or send /rule invoices to someone@example.com");
-    for (const r of rules) {
-      const used = r.used ? ` Used ${r.used} time${r.used > 1 ? "s" : ""}.` : " Not used yet.";
-      await tg.send(env, chatId, `⚙️ Forward ${esc(describeRule(r))} to <b>${esc(r.to_addr)}</b>.${used}`, [[{ text: "Delete", callback_data: `wd:${r.id}` }]]);
-    }
+    for (const r of rules) await tg.send(env, chatId, ruleLine(r), ruleButtons(r));
     return;
   }
   if (cmd === "/rule") {
