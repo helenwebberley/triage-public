@@ -42,8 +42,9 @@ const SCHEMA = {
     suspicious: { type: "boolean" },
     travel: { type: "boolean" },
     reminder: { type: "boolean" },
+    account_security: { type: "boolean" },
   },
-  required: ["category", "summary", "why", "suspicious", "travel", "reminder"],
+  required: ["category", "summary", "why", "suspicious", "travel", "reminder", "account_security"],
   additionalProperties: false,
 };
 
@@ -66,6 +67,12 @@ export function render(msg) {
     .filter((l) => l !== "")
     .join("\n");
 }
+
+// Asked of every email, whoever's prompt runs. Code uses it only to hold an
+// email back from forwarding rules (docs/DECISIONS.md 20), never to act.
+const SECURITY_FIELD = `
+
+account_security: true when the email is about getting into or protecting an account: a sign-in or new-device alert, a one-time, login or verification code, a magic sign-in link, a password reset or change, two-factor setup, account recovery, or an account locked or suspended. False for everything else, including ordinary notifications from the same site.`;
 
 // Server-side refusal fallback exists for the Opus, Sonnet and Fable lines only.
 const hasFallback = (model) => /^claude-(opus|sonnet|fable)-/.test(model);
@@ -96,7 +103,7 @@ export async function classify(env, msg, { owner = true, topics = [] } = {}) {
   const params = {
     model,
     max_tokens: 4000,
-    system: (owner ? OWNER : GUEST) + (topics.length ? topicsPrompt(topics) : ""),
+    system: (owner ? OWNER : GUEST) + SECURITY_FIELD + (topics.length ? topicsPrompt(topics) : ""),
     messages: [{ role: "user", content: render(msg) }],
     output_config: { effort: env.EFFORT || "low", format: { type: "json_schema", schema: schemaFor(topics) } },
   };
@@ -105,7 +112,7 @@ export async function classify(env, msg, { owner = true, topics = [] } = {}) {
     : await client.messages.create(params);
 
   if (res.stop_reason === "refusal") {
-    return { category: "needs_you", summary: "I could not sort this one, so have a look yourself.", why: "classifier declined", suspicious: false, travel: false, reminder: false, matches: [] };
+    return { category: "needs_you", summary: "I could not sort this one, so have a look yourself.", why: "classifier declined", suspicious: false, travel: false, reminder: false, account_security: true, matches: [] };
   }
   const text = res.content.find((b) => b.type === "text")?.text;
   if (!text) throw new Error(`classify: no text (stop_reason ${res.stop_reason})`);

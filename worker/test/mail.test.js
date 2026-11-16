@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseFrom, parseListUnsubscribe, isOneClick, parseMailto, htmlToText, esc, isCopyOf } from "../src/mail.js";
+import { parseFrom, parseListUnsubscribe, isOneClick, parseMailto, htmlToText, esc, isCopyOf, looksLikeAccountSecurity } from "../src/mail.js";
 
 test("parseFrom handles named, quoted and bare addresses", () => {
   assert.deepEqual(parseFrom("Stripe <NoReply@stripe.com>"), { name: "Stripe", addr: "noreply@stripe.com" });
@@ -43,4 +43,15 @@ test("isCopyOf: someone else's mail only when the owner is not addressed", () =>
   assert.equal(isCopyOf(m("hotel@x.com", other, "owner@work.example"), other, mine), false);
   assert.equal(isCopyOf(m("shop@x.com", "owner@gmail.example"), other, mine), false);
   assert.equal(isCopyOf(m(other, "x@y.com"), "", mine), false);
+});
+
+test("looksLikeAccountSecurity holds back codes and resets, not ordinary notifications", () => {
+  const m = (addr, subject) => ({ from: { addr }, subject });
+  assert.equal(looksLikeAccountSecurity(m("security@mail.example.com", "We noticed a new login")), true);
+  assert.equal(looksLikeAccountSecurity(m("notify@example.com", "123456 is your confirmation code")), true);
+  assert.equal(looksLikeAccountSecurity(m("notify@example.com", "Reset your password")), true);
+  assert.equal(looksLikeAccountSecurity(m("notify@example.com", "Sign in to your account")), true);
+  assert.equal(looksLikeAccountSecurity(m("notification@example.com", "Sam commented on your post")), false);
+  assert.equal(looksLikeAccountSecurity(m("notify@example.com", "You have 3 new followers")), false);
+  assert.equal(looksLikeAccountSecurity(m("notifications@example.social", "Alex mentioned you")), false);
 });

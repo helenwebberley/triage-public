@@ -78,3 +78,14 @@ export function isCopyOf(msg, other, mine) {
   if (addressed.some((a) => mine.includes(a))) return false;
   return msg.from.addr === o || addressed.includes(o);
 }
+
+// A belt to the classifier's braces (docs/DECISIONS.md 20): mail that looks
+// like it is about getting into an account is never forwarded by a rule, even
+// when the classifier did not run (muted senders) or missed it.
+const SECURITY_SENDER = /^(security|account[-_.]?security|accounts?|verify|verification|login|signin|password|no-?reply[-_.]?security)[-_.+]?/i;
+const SECURITY_SUBJECT = /\b(security|password|passcode|log[- ]?in|sign[- ]?in|verif\w*|confirm(ation)? code|one[- ]time|2fa|two[- ]factor|authenticat\w*|new device|recover\w*|locked|suspended|reset)\b|\bcode\b/i;
+
+export function looksLikeAccountSecurity(msg) {
+  const local = String(msg.from?.addr || "").split("@")[0];
+  return SECURITY_SENDER.test(local) || SECURITY_SUBJECT.test(String(msg.subject || ""));
+}

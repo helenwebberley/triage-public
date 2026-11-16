@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS rules (
   used         INTEGER NOT NULL DEFAULT 0,
   last_used_ms INTEGER,
   notify       INTEGER NOT NULL DEFAULT 1, -- 0: forward without a Telegram note (decision 19)
+  tell_user_id INTEGER,                    -- a guest told on Telegram of each forward (decision 20)
   created_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS rules_user ON rules (user_id);

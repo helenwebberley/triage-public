@@ -17,7 +17,7 @@ import { unsubscribe } from "./unsubscribe.js";
 import { buildForward, buildReply, pickSender } from "./forward.js";
 import * as tg from "./telegram.js";
 import { seal, randomToken, userKeys, sealWith, openWith, openRow, addrKey } from "./seal.js";
-import { esc, slug, isCopyOf, parseFrom } from "./mail.js";
+import { esc, slug, isCopyOf, parseFrom, looksLikeAccountSecurity } from "./mail.js";
 
 const now = () => Date.now();
 const DAY = 24 * 3600 * 1000;
@@ -75,6 +75,7 @@ async function dropUser(env, user) {
   await run(env, "DELETE FROM senders WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM drafts WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM rules WHERE user_id = ?", user.id);
+  await run(env, "UPDATE rules SET tell_user_id = NULL WHERE tell_user_id = ?", user.id);
   await run(env, "DELETE FROM oauth_states WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM users WHERE id = ?", user.id);
 }
@@ -130,7 +131,13 @@ async function sealLegacySenders(env) {
 // match_key is the keyed hash used to find sender and domain rules.
 
 async function rulesOf(env, u) {
-  const rows = await all(env, "SELECT * FROM rules WHERE user_id = ? ORDER BY id", u.user.id);
+  const rows = await all(
+    env,
+    `SELECT r.*, t.label AS tell_label, t.chat_id AS tell_chat FROM rules r
+     LEFT JOIN users t ON t.id = r.tell_user_id AND t.is_owner = 0
+     WHERE r.user_id = ? ORDER BY r.id`,
+    u.user.id,
+  );
   for (const r of rows) await openRow(u.keys, r, ["match", "to_addr"]);
   return rows;
 }
@@ -140,12 +147,16 @@ const domainOf = (addr) => String(addr || "").toLowerCase().split("@")[1] || "";
 function ruleLine(r) {
   const used = r.used ? ` Used ${r.used} time${r.used > 1 ? "s" : ""}.` : " Not used yet.";
   const note = r.notify === 0 ? " I forward these without telling you." : "";
-  return `⚙️ Forward ${esc(describeRule(r))} to <b>${esc(r.to_addr)}</b>.${used}${note}`;
+  const tell = r.tell_label ? ` I tell <b>${esc(r.tell_label)}</b> on Telegram each time.` : "";
+  return `⚙️ Forward ${esc(describeRule(r))} to <b>${esc(r.to_addr)}</b>.${used}${note}${tell}`;
 }
 
-function ruleButtons(r) {
+// Only the owner can have a rule tell a guest (decision 20).
+function ruleButtons(r, owner) {
   const toggle = r.notify === 0 ? { text: "🔔 Tell me each time", callback_data: `wn:${r.id}:1` } : { text: "🔕 Stop telling me", callback_data: `wn:${r.id}:0` };
-  return [[toggle, { text: "Delete", callback_data: `wd:${r.id}` }]];
+  const rows = [[toggle, { text: "Delete", callback_data: `wd:${r.id}` }]];
+  if (owner) rows.push([{ text: r.tell_label ? `📣 Tell: ${r.tell_label}` : "📣 Tell a guest", callback_data: `wt:${r.id}` }]);
+  return rows;
 }
 
 function describeRule(r) {
@@ -158,6 +169,8 @@ function describeRule(r) {
 // that looks like phishing, never back to the address it came from.
 async function matchRules(u, rules, msg, sender, verdict) {
   if (!rules.length || verdict.suspicious || verdict.category === "junk") return [];
+  // Sign-in codes, password resets and the like stay with the person (decision 20).
+  if (verdict.account_security || looksLikeAccountSecurity(msg)) return [];
   const domainKey = await addrKey(u.keys, "@" + domainOf(msg.from.addr));
   const topicHits = new Set(verdict.matches || []);
   const hits = rules.filter(
@@ -187,6 +200,15 @@ async function forwardByRule(env, u, account, accounts, inbox, msg, rule) {
     if (rule.notify !== 0) await tg.send(env, u.chatId, `↪️ Forwarded <b>${esc(msg.subject)}</b> to ${esc(rule.to_addr)} (your rule: ${esc(describeRule(rule))}).`, undefined, { quiet: true });
   } catch (e) {
     await tg.send(env, u.chatId, `⚠️ Your rule could not forward <b>${esc(msg.subject)}</b> to ${esc(rule.to_addr)} (${esc(String(e.message || e).slice(0, 200))}). Forward it yourself.`);
+    return;
+  }
+  // The guest the owner chose hears that it arrived: only the sender's name
+  // and the subject of the email they were just sent in full.
+  if (u.owner && rule.tell_chat) {
+    const from = msg.from.name || msg.from.addr;
+    await tg
+      .send(env, rule.tell_chat, `📨 ${esc(u.user.label)} has forwarded you <b>${esc(msg.subject)}</b> from ${esc(from)}. It is in ${esc(rule.to_addr)}.`)
+      .catch((err) => console.error("tell guest", rule.tell_user_id, err.message));
   }
 }
 
@@ -495,8 +517,25 @@ async function onCallback(env, u, cb) {
       await tg.edit(env, chatId, msgId, `${original}\n\nAlready gone.`);
       return tg.answer(env, cb.id, "Gone");
     }
-    await tg.edit(env, chatId, msgId, ruleLine(rule), ruleButtons(rule));
+    await tg.edit(env, chatId, msgId, ruleLine(rule), ruleButtons(rule, u.owner));
     return tg.answer(env, cb.id, notify ? "I will tell you each time" : "I will forward these quietly");
+  }
+  if (kind === "wt" && u.owner) {
+    const guests = await all(env, "SELECT id, label FROM users WHERE is_owner = 0 ORDER BY label");
+    if (!guests.length) return tg.answer(env, cb.id, "No guests yet: /invite them first");
+    const rows = guests.map((g) => [{ text: g.label, callback_data: `wg:${Number(arg)}:${g.id}` }]);
+    rows.push([{ text: "Nobody", callback_data: `wg:${Number(arg)}:0` }]);
+    await tg.edit(env, chatId, msgId, `${original}\n\nWho should hear on Telegram each time this rule forwards an email?`, rows);
+    return tg.answer(env, cb.id, "Pick someone");
+  }
+  if (kind === "wg" && u.owner) {
+    const pick = Number(cb.data.split(":")[2]) || null;
+    const guest = pick && (await one(env, "SELECT id FROM users WHERE id = ? AND is_owner = 0", pick));
+    await run(env, "UPDATE rules SET tell_user_id = ? WHERE id = ? AND user_id = ?", guest ? guest.id : null, Number(arg), u.user.id);
+    const rule = (await rulesOf(env, u)).find((r) => r.id === Number(arg));
+    if (!rule) return tg.answer(env, cb.id, "That rule has gone");
+    await tg.edit(env, chatId, msgId, ruleLine(rule), ruleButtons(rule, u.owner));
+    return tg.answer(env, cb.id, rule.tell_label ? `I will tell ${rule.tell_label}` : "I will tell nobody");
   }
   if (kind === "wd") {
     const gone = await run(env, "DELETE FROM rules WHERE id = ? AND user_id = ?", Number(arg), u.user.id);
@@ -760,6 +799,7 @@ const HELP_OWNER = `${HELP_TOP}
 
 Guests (people can also ask to join at https://triage.hw-tools.io):
 /invite Erica: a single-use invite link for someone
+📣 Tell a guest, on a rule in /rules: they hear on Telegram each time it forwards
 /guests: who has joined, and pending invites
 /remove Erica: close their Triage and delete all of it`;
 
@@ -866,7 +906,7 @@ async function onMessage(env, u, m) {
   if (cmd === "/rules") {
     const rules = await rulesOf(env, u);
     if (!rules.length) return tg.send(env, chatId, "No rules yet. Tap ⚙️ Rule on an alert, or send /rule invoices to someone@example.com");
-    for (const r of rules) await tg.send(env, chatId, ruleLine(r), ruleButtons(r));
+    for (const r of rules) await tg.send(env, chatId, ruleLine(r), ruleButtons(r, u.owner));
     return;
   }
   if (cmd === "/rule") {
