@@ -29,6 +29,9 @@ exactly what runs.
 - `worker/src/classify.js`: one Claude call per email, constrained to a JSON
   schema (category, summary, reason, a few flags). The model never chooses an
   action; code does.
+- `worker/src/suggest.js`: a suggested reply, only when the person taps Reply.
+  Text shown in the chat, links stripped by code; it is sent only if they
+  tap Send on the preview, to the one address code chose.
 - `worker/src/seal.js`: per-person encryption. Keys are derived with HKDF from
   one Worker secret; data is sealed with AES-GCM; sender lookups use HMAC.
 - `worker/src/gmail.js`, `icloud.js`, `imap.js`: reading mail.

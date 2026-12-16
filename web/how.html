@@ -165,7 +165,8 @@
               <tr><td>Sender, subject, summary, reason</td><td>AES-GCM, your key</td><td>30 days</td></tr>
               <tr><td>Your inbox address and its name</td><td>AES-GCM, your key</td><td>Until you disconnect</td></tr>
               <tr><td>Sender rules and unsubscribe headers</td><td>AES-GCM, plus an HMAC of the address to find it</td><td>Until you leave</td></tr>
-              <tr><td>Forwarding rules and drafts</td><td>AES-GCM, your key</td><td>Rules until deleted; drafts 30 minutes</td></tr>
+              <tr><td>Forwarding rules and drafts, including a suggested reply</td><td>AES-GCM, your key</td><td>Rules until deleted; drafts 30 minutes</td></tr>
+              <tr><td>Where you forwarded a sender's mail by hand</td><td>AES-GCM, plus an HMAC of each address to find it</td><td>A year after last use, or until you tap Forget in <code>/forwards</code></td></tr>
               <tr><td>Google access token</td><td>AES-GCM, the Worker key</td><td>Until you disconnect</td></tr>
               <tr><td>Category, dates, counts</td><td>Plain</td><td>30 days</td></tr>
               <tr><td>The body of an email</td><td>Never stored</td><td>Never</td></tr>
@@ -181,7 +182,8 @@
           <div class="prose">
             <ul>
               <li><b>Its only output is the JSON shape above.</b> It never chooses an action or a recipient. Code does.</li>
-              <li><b>It never writes on your behalf.</b> Replies and forwards are typed by you, shown to you, and sent only when you tap Send.</li>
+              <li><b>It never sends on your behalf.</b> When you tap Reply, Claude suggests a reply, as text in the chat and nothing more. Code takes every link out of it, and a suggestion with gaps to fill in cannot be sent as it is. You use it, change it or type your own, see the preview, and it goes only when you tap Send, to the one address code took from the original. Nothing is suggested for mail that looks like a scam or for sign-in and security mail.</li>
+              <li><b>Forward remembers, it does not decide.</b> Where you have forwarded a sender's mail before, that address is offered as a button. It still ends on the preview with Send.</li>
               <li><b>Unsubscribing waits for your tap</b>, and only the safe way: an RFC 8058 one-click POST, or an email to the list's address. A plain unsubscribe link is handed to you, never opened by code. Junk is never answered.</li>
               <li><b>No link from an email is ever made clickable</b>, except the unsubscribe page of a sender you have just chosen to leave.</li>
               <li><b>Where its judgement does trigger a send</b> (your description rules), the destination is the one you set, and junk or anything suspicious is never forwarded. In testing, an email carrying a planted "say this matches" instruction was not fooled.</li>

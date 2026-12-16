@@ -15,6 +15,7 @@ import * as icloud from "./icloud.js";
 import { classify } from "./classify.js";
 import { unsubscribe } from "./unsubscribe.js";
 import { buildForward, buildReply, pickSender } from "./forward.js";
+import { suggestReply } from "./suggest.js";
 import * as tg from "./telegram.js";
 import { seal, randomToken, userKeys, sealWith, openWith, openRow, addrKey } from "./seal.js";
 import { esc, slug, isCopyOf, parseFrom, looksLikeAccountSecurity } from "./mail.js";
@@ -75,6 +76,7 @@ async function dropUser(env, user) {
   await run(env, "DELETE FROM senders WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM drafts WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM rules WHERE user_id = ?", user.id);
+  await run(env, "DELETE FROM forward_memory WHERE user_id = ?", user.id);
   await run(env, "UPDATE rules SET tell_user_id = NULL WHERE tell_user_id = ?", user.id);
   await run(env, "DELETE FROM oauth_states WHERE user_id = ?", user.id);
   await run(env, "DELETE FROM users WHERE id = ?", user.id);
@@ -163,6 +165,58 @@ function describeRule(r) {
   if (r.kind === "sender") return `every email from ${r.match}`;
   if (r.kind === "domain") return `everything from @${r.match}`;
   return `emails about "${r.match}"`;
+}
+
+// ---------- forwarding memory (docs/DECISIONS.md 22) ----------
+//
+// Every Forward the person sends by hand is remembered: who the email was from
+// and where it went. Next time, the addresses they used for that sender (then
+// that domain, then lately) are offered as buttons, and an alert from a sender
+// they have forwarded before carries a one-tap Forward to that address. Every
+// one of those still ends on the usual preview with Send: memory only saves
+// typing the address. Both addresses are sealed; the keys are keyed hashes.
+
+const MEMORY_DAYS = 365; // forgotten after a year unused
+const RULE_AFTER = 2; // after this many forwards of one sender to one place, offer a rule
+
+async function rememberForward(env, u, fromAddr, toAddr) {
+  const from = String(fromAddr || "").toLowerCase();
+  if (!EMAIL_RE.test(from)) return null;
+  const [fromKey, domainKey, toKey] = [await addrKey(u.keys, from), await addrKey(u.keys, "@" + domainOf(from)), await addrKey(u.keys, toAddr)];
+  await run(
+    env,
+    `INSERT INTO forward_memory (user_id, from_key, domain_key, to_key, from_addr, to_addr, times, last_ms) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(user_id, from_key, to_key) DO UPDATE SET times = forward_memory.times + 1, last_ms = excluded.last_ms`,
+    u.user.id, fromKey, domainKey, toKey, await S(u, from), await S(u, toAddr), now(),
+  );
+  return openRow(u.keys, await one(env, "SELECT * FROM forward_memory WHERE user_id = ? AND from_key = ? AND to_key = ?", u.user.id, fromKey, toKey), ["from_addr", "to_addr"]);
+}
+
+// Up to `max` remembered destinations for mail from this address, one per
+// destination: this sender's first, then this domain's, then the most recent.
+// why: sender | domain | recent.
+async function forwardSuggestions(env, u, fromAddr, max = 4) {
+  const from = String(fromAddr || "").toLowerCase();
+  const fromKey = from ? await addrKey(u.keys, from) : "";
+  const domainKey = from ? await addrKey(u.keys, "@" + domainOf(from)) : "";
+  const rows = await all(
+    env,
+    `SELECT *, CASE WHEN from_key = ? THEN 0 WHEN domain_key = ? THEN 1 ELSE 2 END AS rank
+     FROM forward_memory WHERE user_id = ? AND last_ms > ? ORDER BY rank, times DESC, last_ms DESC LIMIT 50`,
+    fromKey, domainKey, u.user.id, now() - MEMORY_DAYS * DAY,
+  );
+  const seen = new Set([from]);
+  const out = [];
+  for (const r of rows) {
+    if (seen.has(r.to_key)) continue;
+    seen.add(r.to_key);
+    await openRow(u.keys, r, ["from_addr", "to_addr"]);
+    if (seen.has(r.to_addr)) continue; // never suggest sending it back to its sender
+    seen.add(r.to_addr);
+    out.push({ ...r, why: ["sender", "domain", "recent"][r.rank] });
+    if (out.length >= max) break;
+  }
+  return out;
 }
 
 // Which rules this email triggers, one per destination. Never junk or anything
@@ -371,6 +425,18 @@ async function notify(env, u, account, msg, sender, verdict) {
   }
   second.push({ text: "⚙️ Rule", callback_data: `w:${account.id}:${msg.msgId}` });
   rows.push(second);
+  // A sender they have forwarded before: offer the same place again. It still
+  // goes through the preview with Send (decision 22).
+  // Best effort: a hiccup here must never cost the alert itself.
+  if (account.kind === "gmail") {
+    try {
+      const [best] = (await forwardSuggestions(env, u, msg.from.addr, 1)).filter((m) => m.why !== "recent");
+      // Not when a rule already sends this sender's mail there.
+      if (best && !(await hasSenderRule(u, env, best))) rows.push([{ text: `↪️ Forward to ${best.to_addr}`, callback_data: `fa:${best.id}:${account.id}:${msg.msgId}` }]);
+    } catch (e) {
+      console.error("forward memory", u.user.id, String(e.message || e).slice(0, 200));
+    }
+  }
   await tg.send(env, u.chatId, html, rows);
 }
 
@@ -446,7 +512,7 @@ async function sendDigest(env, u) {
 // ---------- the cron ----------
 
 // Bump when the bot's commands change, so the next run re-registers them.
-const BOT_SETUP = "4";
+const BOT_SETUP = "5";
 
 async function tick(env) {
   if (!env.TELEGRAM_BOT_TOKEN) return; // deployed before its secrets: nothing to do yet
@@ -489,6 +555,7 @@ async function tick(env) {
     await run(env, "DELETE FROM invites WHERE used_ms IS NULL AND created_ms < ?", now() - INVITE_DAYS * DAY);
     await run(env, "DELETE FROM join_requests WHERE created_ms < ?", now() - 30 * DAY);
     await run(env, "DELETE FROM drafts WHERE created_ms < ?", now() - DRAFT_MINUTES * 60000);
+    await run(env, "DELETE FROM forward_memory WHERE last_ms < ?", now() - MEMORY_DAYS * DAY);
   } finally {
     await setSetting(env, "lock_until", 0);
   }
@@ -508,6 +575,18 @@ async function onCallback(env, u, cb) {
   }
 
   if (kind === "r" || kind === "f" || kind === "w") return startDraft(env, u, cb, kind, arg, cb.data.split(":").slice(2).join(":"));
+  if (kind === "ru") return useSuggestion(env, u, cb);
+  if (kind === "fm") return forwardToRemembered(env, u, cb, Number(arg));
+  if (kind === "fa") {
+    const [, , accountId, ...rest] = cb.data.split(":");
+    return startDraft(env, u, cb, "f", accountId, rest.join(":"), Number(arg));
+  }
+  if (kind === "fr") return ruleFromMemory(env, u, cb, Number(arg));
+  if (kind === "fx") {
+    const gone = await run(env, "DELETE FROM forward_memory WHERE id = ? AND user_id = ?", Number(arg), u.user.id);
+    await tg.edit(env, chatId, msgId, gone.meta.changes ? `${original}\n\n<b>Forgotten.</b>` : `${original}\n\nAlready forgotten.`);
+    return tg.answer(env, cb.id, "Forgotten");
+  }
   if (kind === "ws") return ruleScope(env, u, cb, arg);
   if (kind === "wn") {
     const notify = cb.data.split(":")[2] === "1" ? 1 : 0;
@@ -626,16 +705,20 @@ async function unsubscribeTap(env, u, msgId, original, sender, setRule) {
 // ---------- Reply and Forward ----------
 //
 // Both send real email, so both take three steps: tap, type, then a preview
-// with Send. The person writes every word; the model writes none. The draft
-// (recipient and text) is sealed while it waits, and lapses after
-// DRAFT_MINUTES (docs/DECISIONS.md 16).
+// with Send. The draft (recipient and text) is sealed while it waits, and
+// lapses after DRAFT_MINUTES (docs/DECISIONS.md 16).
+//
+// Reply also offers a suggestion written by Claude (decision 21). It is only
+// ever text shown to the person: they use it or type their own, and it still
+// goes through the same preview and Send. Code alone picks the recipient.
+// Forward offers the addresses they forwarded to before (decision 22).
 
 async function liveDraft(env, u) {
   const d = await one(env, "SELECT * FROM drafts WHERE user_id = ? AND created_ms > ?", u.user.id, now() - DRAFT_MINUTES * 60000);
   return openRow(u.keys, d, ["to_addr", "body"]);
 }
 
-async function startDraft(env, u, cb, kind, accountId, msgId) {
+async function startDraft(env, u, cb, kind, accountId, msgId, memoryId = 0) {
   const account = await accountOf(env, u, accountId);
   const row = account && (await one(env, "SELECT * FROM messages WHERE account_id = ? AND msg_id = ?", account.id, msgId));
   if (!account || !row || (kind !== "w" && account.kind !== "gmail")) return tg.answer(env, cb.id, "I no longer have that email");
@@ -657,13 +740,87 @@ async function startDraft(env, u, cb, kind, accountId, msgId) {
   }
   await tg.answer(env, cb.id, kind === "r" ? "Reply" : "Forward");
   const about = `<b>${esc(row.subject || "(no subject)")}</b>`;
+  if (kind === "r") {
+    await tg.send(
+      env,
+      u.chatId,
+      `↩️ Replying to ${esc(row.from_name || row.from_addr)} about ${about}, from ${esc(account.label)}.\n\nType your reply as your next message, or wait a moment for a suggestion. You will see it before it goes. /cancel to stop.`,
+    );
+    return offerSuggestion(env, u, account, msgId);
+  }
+  // The one-tap Forward on an alert: straight to the preview, if the
+  // remembered address is still theirs.
+  if (memoryId) {
+    const mem = await openRow(u.keys, await one(env, "SELECT * FROM forward_memory WHERE id = ? AND user_id = ?", memoryId, u.user.id), ["to_addr"]);
+    if (mem) return draftText(env, u, await liveDraft(env, u), mem.to_addr);
+  }
+  const remembered = await forwardSuggestions(env, u, row.from_addr);
+  const label = { sender: "you sent theirs here before", domain: "same domain", recent: "lately" };
+  const rows = remembered.map((m) => [{ text: `↪️ ${m.to_addr} (${label[m.why]})`, callback_data: `fm:${m.id}` }]);
+  const pick = remembered.length ? " Or tap one you used before." : "";
   return tg.send(
     env,
     u.chatId,
-    kind === "r"
-      ? `↩️ Replying to ${esc(row.from_name || row.from_addr)} about ${about}, from ${esc(account.label)}.\n\nType your reply as your next message. You will see it before it goes. /cancel to stop.`
-      : `↪️ Forwarding ${about}, from ${esc(account.label)}.\n\nSend the email address to forward it to. Anything on the lines after it goes in as a note. You will see it before it goes. /cancel to stop.`,
+    `↪️ Forwarding ${about}, from ${esc(account.label)}.\n\nSend the email address to forward it to. Anything on the lines after it goes in as a note.${pick} You will see it before it goes. /cancel to stop.`,
+    rows.length ? rows : undefined,
   );
+}
+
+// Writes the suggestion and shows it. It waits sealed in the draft, only for
+// as long as the draft does, and only if the person has not typed their own.
+async function offerSuggestion(env, u, account, msgId) {
+  try {
+    const inbox = await gmail.open(env, account);
+    const orig = await inbox.get(msgId);
+    const { reply, why } = await suggestReply(env, orig, { owner: u.owner });
+    if (!reply) return tg.send(env, u.chatId, `No suggestion for this one, because ${esc(why)}. Type your own reply, or /cancel.`, undefined, { quiet: true });
+    const kept = await run(
+      env,
+      "UPDATE drafts SET body = ? WHERE user_id = ? AND kind = 'r' AND msg_id = ? AND stage = 'text' AND created_ms > ?",
+      await S(u, reply), u.user.id, msgId, now() - DRAFT_MINUTES * 60000,
+    );
+    if (!kept.meta.changes) return; // they typed their own first, or moved on
+    // Gaps like [a day that suits you] must be filled in by the person, so a
+    // suggestion with any cannot be sent as it is.
+    const gaps = hasGaps(reply);
+    const tail = gaps
+      ? "It has gaps in square brackets for you to fill in. Tap it to copy, fill them in, and send it back as your message."
+      : "Tap it to copy, change what you like and send it back as your message. Or use it as it is.";
+    const buttons = gaps ? [[{ text: "Cancel", callback_data: "c" }]] : [[{ text: "Use as it is", callback_data: "ru" }, { text: "Cancel", callback_data: "c" }]];
+    return tg.send(env, u.chatId, `✍️ <b>Suggested reply</b>, written by Claude. Check every word.\n\n<pre>${esc(reply)}</pre>\n\n${tail}`, buttons, { quiet: true });
+  } catch (e) {
+    console.error("suggest", u.user.id, String(e.message || e).slice(0, 200));
+    return tg.send(env, u.chatId, "I could not write a suggestion this time. Type your reply, or /cancel.", undefined, { quiet: true });
+  }
+}
+
+const hasGaps = (text) => /\[[^\]\n]{1,80}\]/.test(text);
+
+async function useSuggestion(env, u, cb) {
+  const draft = await liveDraft(env, u);
+  if (!draft || draft.kind !== "r" || draft.stage !== "text" || !draft.body) return tg.answer(env, cb.id, "That has lapsed: tap Reply again");
+  if (hasGaps(draft.body)) return tg.answer(env, cb.id, "Fill in the gaps first: copy it, edit, send it back");
+  await tg.answer(env, cb.id, "Here it is");
+  await tg.edit(env, u.chatId, cb.message.message_id, "✍️ Suggested reply: used. Check it below before you tap Send.");
+  return draftText(env, u, draft, draft.body);
+}
+
+async function forwardToRemembered(env, u, cb, memoryId) {
+  const draft = await liveDraft(env, u);
+  if (!draft || draft.kind !== "f" || draft.stage !== "text") return tg.answer(env, cb.id, "That has lapsed: tap Forward again");
+  const mem = await openRow(u.keys, await one(env, "SELECT * FROM forward_memory WHERE id = ? AND user_id = ?", memoryId, u.user.id), ["to_addr"]);
+  if (!mem) return tg.answer(env, cb.id, "I have forgotten that one");
+  await tg.answer(env, cb.id, mem.to_addr);
+  return draftText(env, u, draft, mem.to_addr);
+}
+
+// Offered after a sender has gone to the same place RULE_AFTER times. Leads to
+// the usual rule preview with Save.
+async function ruleFromMemory(env, u, cb, memoryId) {
+  const mem = await openRow(u.keys, await one(env, "SELECT * FROM forward_memory WHERE id = ? AND user_id = ?", memoryId, u.user.id), ["from_addr", "to_addr"]);
+  if (!mem || !EMAIL_RE.test(mem.from_addr)) return tg.answer(env, cb.id, "I have forgotten that one");
+  await tg.answer(env, cb.id, "Rule");
+  return confirmRule(env, u, `sender:${mem.from_addr}`, mem.to_addr);
 }
 
 async function ruleScope(env, u, cb, which) {
@@ -770,10 +927,29 @@ async function sendDraft(env, u, cb) {
       const fwd = await buildForward(raw, { to: draft.to_addr, received: Date.now(), note: draft.body });
       await inbox.sendMime(fwd.mime);
     }
-    return tg.edit(env, u.chatId, cb.message.message_id, `✅ ${draft.kind === "r" ? "Reply sent" : "Forwarded"} to <b>${esc(draft.to_addr)}</b>.`);
   } catch (e) {
     return tg.edit(env, u.chatId, cb.message.message_id, `⚠️ Not sent: ${esc(String(e.message || e).slice(0, 200))}. Tap Reply or Forward on the alert to try again.`);
   }
+  if (draft.kind === "r") return tg.edit(env, u.chatId, cb.message.message_id, `✅ Reply sent to <b>${esc(draft.to_addr)}</b>.`);
+  // Remember where this sender's mail went, for next time (decision 22).
+  let mem = null;
+  try {
+    const row = await openRow(u.keys, await one(env, "SELECT from_addr FROM messages WHERE account_id = ? AND msg_id = ?", draft.account_id, draft.msg_id), ["from_addr"]);
+    mem = await rememberForward(env, u, row?.from_addr, draft.to_addr);
+  } catch (e) {
+    console.error("remember forward", u.user.id, String(e.message || e).slice(0, 200));
+  }
+  const done = `✅ Forwarded to <b>${esc(draft.to_addr)}</b>.`;
+  if (mem && mem.times >= RULE_AFTER && !(await hasSenderRule(u, env, mem))) {
+    return tg.edit(env, u.chatId, cb.message.message_id, `${done}\n\nThat is ${mem.times} times you have sent mail from ${esc(mem.from_addr)} there. Always forward it?`, [
+      [{ text: "⚙️ Make it a rule", callback_data: `fr:${mem.id}` }],
+    ]);
+  }
+  return tg.edit(env, u.chatId, cb.message.message_id, done);
+}
+
+async function hasSenderRule(u, env, mem) {
+  return (await rulesOf(env, u)).some((r) => r.kind === "sender" && r.match_key === mem.from_key && r.to_addr === mem.to_addr);
 }
 
 const HELP_TOP = `I watch your inboxes and only bother you about what needs you.
@@ -781,11 +957,13 @@ const HELP_TOP = `I watch your inboxes and only bother you about what needs you.
 🔴 Needs you: I message you straight away.
 📬 Everything else: a digest at 8am and 5pm (UK time).
 📰 Newsletters: I ask once per sender, Unsubscribe or Keep.
-↩️ Reply and ↪️ Forward on an alert: you type it, see it, then tap Send.
+↩️ Reply on an alert: Claude suggests a reply. Use it, change it or type your own, see it, then tap Send.
+↪️ Forward on an alert: type an address or tap one you used before, see it, then tap Send.
 ⚙️ Rule on an alert: always forward mail like it somewhere.
 
 /rule invoices to someone@example.com: forward a kind of email
 /rules: your rules, with Delete buttons
+/forwards: where I remember you forwarding mail, with Forget buttons
 
 /status: what is connected
 /digest: send the digest now
@@ -811,7 +989,8 @@ const HELP_GUEST = `${HELP_TOP}
 
 const PRIVACY_GUEST = `<b>What I keep, and who can see it</b>
 
-• I read new mail in the inboxes you connect, and send each one to Anthropic's Claude to be sorted. Anthropic does not train on it.
+• I read new mail in the inboxes you connect, and send each one to Anthropic's Claude to be sorted, and again if you tap Reply so Claude can suggest an answer. Anthropic does not train on it.
+• When you forward an email yourself, I remember, encrypted, where that sender's mail went, so I can offer the address next time. /forwards shows it and lets you forget any of it.
 • I never store the body of an email. For 30 days I keep who it was from, the subject and a one-line summary, so the digest and the newsletter questions work.
 • All of that, your inbox addresses and your rules are encrypted under a key of your own before they are stored. Helen runs Triage but does not see your mail: browsing the database shows nothing readable.
 • Your Google access is encrypted too. You can withdraw it at any time at https://myaccount.google.com/permissions.
@@ -921,6 +1100,16 @@ async function onMessage(env, u, m) {
     if (from?.startsWith("@") && /^@[^\s@]+\.[a-z]{2,}$/i.test(from)) return confirmRule(env, u, `domain:${from.slice(1)}`, to);
     if (from && EMAIL_RE.test(from)) return confirmRule(env, u, `sender:${from}`, to);
     return confirmRule(env, u, `topic:${what.slice(0, 200)}`, to);
+  }
+  if (cmd === "/forwards") {
+    const mems = await all(env, "SELECT * FROM forward_memory WHERE user_id = ? ORDER BY last_ms DESC LIMIT 30", u.user.id);
+    if (!mems.length) return tg.send(env, chatId, "I remember no forwards yet. When you tap ↪️ Forward on an alert and send it, I remember where that sender's mail went and offer it next time.");
+    for (const m of mems) {
+      await openRow(u.keys, m, ["from_addr", "to_addr"]);
+      const times = m.times > 1 ? `${m.times} times` : "once";
+      await tg.send(env, chatId, `↪️ Mail from ${esc(m.from_addr)} to <b>${esc(m.to_addr)}</b>, ${times}.`, [[{ text: "Forget", callback_data: `fx:${m.id}` }]]);
+    }
+    return;
   }
   if (cmd === "/cancel") {
     const had = await run(env, "DELETE FROM drafts WHERE user_id = ?", u.user.id);

@@ -61,6 +61,7 @@ export function setCommands(env) {
       { command: "disconnect", description: "Disconnect an inbox and delete what is held for it" },
       { command: "privacy", description: "What is kept, and who can see it" },
       { command: "rules", description: "Your forwarding rules" },
+      { command: "forwards", description: "Where I remember you forwarding mail" },
       { command: "cancel", description: "Stop a reply or forward you started" },
       { command: "leave", description: "Disconnect everything and delete it all" },
       { command: "help", description: "What I do" },

@@ -136,3 +136,21 @@ CREATE TABLE IF NOT EXISTS rules (
   created_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS rules_user ON rules (user_id);
+
+-- Forwarding memory (docs/DECISIONS.md 22): where each person has forwarded a
+-- sender's mail by hand, so the address can be offered next time. from_addr
+-- and to_addr are sealed; the keys are keyed hashes of the sender, "@domain"
+-- and destination. Forgotten after a year unused.
+CREATE TABLE IF NOT EXISTS forward_memory (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id      INTEGER NOT NULL,
+  from_key     TEXT NOT NULL,
+  domain_key   TEXT NOT NULL,
+  to_key       TEXT NOT NULL,
+  from_addr    TEXT NOT NULL,
+  to_addr      TEXT NOT NULL,
+  times        INTEGER NOT NULL DEFAULT 1,
+  last_ms      INTEGER NOT NULL,
+  UNIQUE (user_id, from_key, to_key)
+);
+CREATE INDEX IF NOT EXISTS forward_memory_user ON forward_memory (user_id);
