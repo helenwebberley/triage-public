@@ -10,12 +10,15 @@
 //   fetch()      /telegram (bot webhook), /oauth/callback (Google connect),
 //                /health.
 
+import { WorkerEntrypoint } from "cloudflare:workers";
 import * as gmail from "./gmail.js";
 import * as icloud from "./icloud.js";
 import { classify } from "./classify.js";
 import { unsubscribe } from "./unsubscribe.js";
 import { buildForward, buildReply, pickSender } from "./forward.js";
 import { suggestReply } from "./suggest.js";
+import { NOTE_KEY, sendOwnerNote } from "./note.js";
+import { tellOwner } from "./apps.js";
 import * as tg from "./telegram.js";
 import { seal, randomToken, userKeys, sealWith, openWith, openRow, addrKey } from "./seal.js";
 import { esc, slug, isCopyOf, parseFrom, looksLikeAccountSecurity } from "./mail.js";
@@ -548,6 +551,18 @@ async function tick(env) {
         await maybeDigest(env, u);
       } catch (e) {
         console.error("digest", user.id, e.message); // a blocked bot must not stop the others
+      }
+      if (u.owner) {
+        try {
+          await sendOwnerNote({
+            now: now(),
+            read: () => getSetting(env, NOTE_KEY),
+            remove: (value) => run(env, "DELETE FROM settings WHERE key = ? AND value = ?", NOTE_KEY, value),
+            send: (html, buttons) => tg.send(env, u.chatId, html, buttons),
+          });
+        } catch (e) {
+          console.error("note", e.message); // tried again on the next run
+        }
       }
     }
     await run(env, "DELETE FROM messages WHERE created_ms < ?", now() - 30 * DAY);
@@ -1324,6 +1339,14 @@ async function onOAuthCallback(env, url) {
   );
   await tg.send(env, u.chatId, `Connected <b>${esc(label)}</b> (${esc(email)}). I will only look at mail arriving from now on.`);
   return page("Connected", `${esc(label)} is connected. You can close this tab and go back to Telegram.`);
+}
+
+// The one thing the owner's other apps may ask for (src/apps.js). Not on the web:
+// only a service binding in the same Cloudflare account reaches it.
+export class AppNotes extends WorkerEntrypoint {
+  tell(note) {
+    return tellOwner(this.env, note);
+  }
 }
 
 export default {

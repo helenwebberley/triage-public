@@ -37,6 +37,8 @@ exactly what runs.
 - `worker/src/gmail.js`, `icloud.js`, `imap.js`: reading mail.
 - `worker/src/forward.js`, `unsubscribe.js`, `telegram.js`: sending,
   unsubscribing, talking.
+- `worker/src/apps.js`: lets the owner's other Workers send the owner a short
+  note through this bot, over a private service binding.
 - `worker/schema.sql`: the D1 database. `worker/migrations/`: changes to a live one.
 - `web/`: the public page, served as Worker static assets.
 
