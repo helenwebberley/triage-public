@@ -26,6 +26,15 @@ export function send(env, chatId, html, buttons, { quiet = false } = {}) {
   });
 }
 
+// A file someone sent the bot, such as a voice note. The address holds the bot
+// token, so it never appears in an error.
+export async function download(env, fileId) {
+  const file = await api(env, "getFile", { file_id: fileId });
+  const r = await fetch(`${env.TELEGRAM_API || "https://api.telegram.org"}/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.file_path}`).catch(() => null);
+  if (!r?.ok) throw new Error(`telegram file: ${r ? r.status : "unreachable"}`);
+  return r.arrayBuffer();
+}
+
 export function edit(env, chatId, messageId, html, buttons) {
   return api(env, "editMessageText", {
     chat_id: chatId,
@@ -51,22 +60,25 @@ export function setWebhook(env) {
   });
 }
 
-export function setCommands(env) {
-  return api(env, "setMyCommands", {
-    commands: [
-      { command: "status", description: "What is connected and when it last checked" },
-      { command: "digest", description: "Send the digest now" },
-      { command: "mode", description: "watch or act" },
-      { command: "connect", description: "Connect a Google inbox: /connect Gmail" },
-      { command: "disconnect", description: "Disconnect an inbox and delete what is held for it" },
-      { command: "privacy", description: "What is kept, and who can see it" },
-      { command: "rules", description: "Your forwarding rules" },
-      { command: "forwards", description: "Where I remember you forwarding mail" },
-      { command: "cancel", description: "Stop a reply or forward you started" },
-      { command: "leave", description: "Disconnect everything and delete it all" },
-      { command: "help", description: "What I do" },
-    ],
-  });
+// ownerChat: the owner's own menu has their extra commands too.
+export async function setCommands(env, ownerChat) {
+  const commands = [
+    { command: "status", description: "What is connected and when it last checked" },
+    { command: "digest", description: "Send the digest now" },
+    { command: "mode", description: "watch or act" },
+    { command: "connect", description: "Connect a Google inbox: /connect Gmail" },
+    { command: "disconnect", description: "Disconnect an inbox and delete what is held for it" },
+    { command: "privacy", description: "What is kept, and who can see it" },
+    { command: "rules", description: "Your forwarding rules" },
+    { command: "forwards", description: "Where I remember you forwarding mail" },
+    { command: "cancel", description: "Stop a reply or forward you started" },
+    { command: "leave", description: "Disconnect everything and delete it all" },
+    { command: "help", description: "What I do" },
+  ];
+  await api(env, "setMyCommands", { commands });
+  if (!ownerChat || !env.NUDGES) return;
+  const nudges = { command: "nudges", description: "What your projects are waiting on you for" };
+  await api(env, "setMyCommands", { commands: [nudges, ...commands], scope: { type: "chat", chat_id: ownerChat } });
 }
 
 // The bot's own username, for building invite links.

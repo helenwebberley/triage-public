@@ -6,7 +6,7 @@
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "tail": "wrangler tail",
-    "test": "node --test test/*.test.js"
+    "test": "node bundle-web.mjs && node --test test/*.test.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.1.0",

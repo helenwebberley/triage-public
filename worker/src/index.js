@@ -19,6 +19,9 @@ import { buildForward, buildReply, pickSender } from "./forward.js";
 import { suggestReply } from "./suggest.js";
 import { NOTE_KEY, sendOwnerNote } from "./note.js";
 import { tellOwner } from "./apps.js";
+import { onNudgeMessage, onNudgeTap, sendNudges } from "./nudges.js";
+import { getSetting, setSetting } from "./settings.js";
+import { servePage } from "./web.js";
 import * as tg from "./telegram.js";
 import { seal, randomToken, userKeys, sealWith, openWith, openRow, addrKey } from "./seal.js";
 import { esc, slug, isCopyOf, parseFrom, looksLikeAccountSecurity } from "./mail.js";
@@ -40,13 +43,6 @@ const MESSAGE_SEALED = ["from_addr", "from_name", "subject", "summary", "why"];
 const one = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).first();
 const all = async (env, sql, ...args) => (await env.DB.prepare(sql).bind(...args).all()).results;
 const run = (env, sql, ...args) => env.DB.prepare(sql).bind(...args).run();
-
-async function getSetting(env, key) {
-  return (await one(env, "SELECT value FROM settings WHERE key = ?", key))?.value ?? null;
-}
-function setSetting(env, key, value) {
-  return run(env, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, String(value));
-}
 
 // ---------- people ----------
 
@@ -515,13 +511,13 @@ async function sendDigest(env, u) {
 // ---------- the cron ----------
 
 // Bump when the bot's commands change, so the next run re-registers them.
-const BOT_SETUP = "5";
+const BOT_SETUP = "6";
 
 async function tick(env) {
   if (!env.TELEGRAM_BOT_TOKEN) return; // deployed before its secrets: nothing to do yet
   if ((await getSetting(env, "bot_setup")) !== `${env.PUBLIC_URL}|${BOT_SETUP}`) {
     await tg.setWebhook(env);
-    await tg.setCommands(env);
+    await tg.setCommands(env, (await ownerUser(env))?.chat_id);
     await setSetting(env, "bot_setup", `${env.PUBLIC_URL}|${BOT_SETUP}`);
   }
 
@@ -533,6 +529,13 @@ async function tick(env) {
     if (!(await sealLegacySenders(env))) return; // more to seal: carry on next run
     for (const user of await all(env, "SELECT * FROM users ORDER BY is_owner DESC, id")) {
       const u = await person(env, user);
+      if (u.owner) {
+        try {
+          await sendNudges(env, u.chatId); // first, so slow mail never makes them late
+        } catch (e) {
+          console.error("nudges", e.message);
+        }
+      }
       const accounts = await accountsOf(env, u);
       if (u.owner) await rescue(env, u, accounts);
       for (const account of accounts) {
@@ -589,6 +592,7 @@ async function onCallback(env, u, cb) {
     return tg.answer(env, cb.id, "Done");
   }
 
+  if ((kind === "nd" || kind === "ni") && u.owner && env.NUDGES) return onNudgeTap(env, chatId, cb);
   if (kind === "r" || kind === "f" || kind === "w") return startDraft(env, u, cb, kind, arg, cb.data.split(":").slice(2).join(":"));
   if (kind === "ru") return useSuggestion(env, u, cb);
   if (kind === "fm") return forwardToRemembered(env, u, cb, Number(arg));
@@ -985,7 +989,15 @@ const HELP_TOP = `I watch your inboxes and only bother you about what needs you.
 /mode watch: I sort and tell you, but never touch your mailbox on my own
 /mode act: I also archive newsletters and junk`;
 
-const HELP_OWNER = `${HELP_TOP}
+const HELP_NUDGES = `
+
+👋 Nudges: what your projects are waiting on you for.
+Reply to one by text or voice note, and I save it for that project.
+Send "Project name: your idea" and I save it as a new idea.
+/nudges: what is waiting, and when nudges come
+nudges 8am 7pm, or nudges London: change the times or time zone`;
+
+const helpOwner = (env) => `${HELP_TOP}${env.NUDGES ? `${HELP_NUDGES}\n` : ""}
 /connect HW Gmail: connect a Google inbox
 /connect iCloud you@icloud.com: connect iCloud
 /disconnect HW Gmail: disconnect one and delete what I hold for it
@@ -1097,6 +1109,17 @@ async function onMessage(env, u, m) {
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(" ");
 
+  // The owner's nudges, their replies and new ideas (decision 25).
+  if (u.owner && env.NUDGES) {
+    const drafting = (await liveDraft(env, u))?.stage === "text";
+    try {
+      if (await onNudgeMessage(env, chatId, m, { drafting })) return;
+    } catch (e) {
+      console.error("nudge message", e.message);
+      return tg.send(env, chatId, "⚠️ Something went wrong, so that may not be saved. Please send it again in a few minutes.");
+    }
+  }
+
   if (cmd === "/rules") {
     const rules = await rulesOf(env, u);
     if (!rules.length) return tg.send(env, chatId, "No rules yet. Tap ⚙️ Rule on an alert, or send /rule invoices to someone@example.com");
@@ -1203,7 +1226,7 @@ async function onMessage(env, u, m) {
       [{ text: `Connect ${arg}`, url: gmail.authUrl(env, state) }],
     ]);
   }
-  return tg.send(env, chatId, u.owner ? HELP_OWNER : HELP_GUEST);
+  return tg.send(env, chatId, u.owner ? helpOwner(env) : HELP_GUEST);
 }
 
 // Someone with no row yet. Two ways in: Helen's one-time pairing code (only while
@@ -1215,7 +1238,7 @@ async function onStranger(env, m, chatId) {
   if (!(await ownerUser(env))) {
     if (env.PAIR_CODE && code === env.PAIR_CODE) {
       await run(env, "INSERT INTO users (chat_id, label, is_owner, created_ms) VALUES (?, 'Helen', 1, ?)", chatId, now());
-      return tg.send(env, chatId, `Hello Helen. Paired.\n\n${HELP_OWNER}`);
+      return tg.send(env, chatId, `Hello Helen. Paired.\n\n${helpOwner(env)}`);
     }
     return;
   }
@@ -1351,9 +1374,11 @@ export class AppNotes extends WorkerEntrypoint {
 
 export default {
   async fetch(request, env, ctx) {
+    const page = servePage(request);
+    if (page) return page;
     const url = new URL(request.url);
     if (url.pathname === "/health") return Response.json({ ok: true });
-    // The page itself is web/, served before the Worker. Google's consent screen
+    // Google's consent screen
     // links /privacy, which is a section of that page.
     if (url.pathname === "/privacy") return Response.redirect(`${env.PUBLIC_URL}/#privacy`, 301);
 

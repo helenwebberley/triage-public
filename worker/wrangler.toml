@@ -34,16 +34,31 @@ TRAVEL_FROM = ""
 COPIES_OF = ""
 COPIES_LABEL = "A copy"
 DIGEST_HOURS = "8,17"
+NUDGE_TIMES = "09:00,18:00"
+NUDGE_TZ = "Europe/London"
 MAX_PER_RUN = "25"
 ASKS_PER_DIGEST = "8"
 
-[assets]
-directory = "../web"
+# The public pages in web/ are packed into the Worker before each deploy
+# (docs/DECISIONS.md 26), so nothing is uploaded separately.
+[build]
+command = "node bundle-web.mjs"
+watch_dir = "../web"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "triage"
 database_id = "your-d1-database-id"
+
+# Optional, owner only: nudges about what your own projects are waiting on you
+# for. Create a second database, apply nudges.sql to it, and uncomment. The AI
+# binding writes down voice notes.
+# [[d1_databases]]
+# binding = "NUDGES"
+# database_name = "nudges"
+# database_id = "your-nudges-database-id"
+# [ai]
+# binding = "AI"
 
 # Uncomment to serve on your own domain.
 # [[routes]]

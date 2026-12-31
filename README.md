@@ -39,8 +39,12 @@ exactly what runs.
   unsubscribing, talking.
 - `worker/src/apps.js`: lets the owner's other Workers send the owner a short
   note through this bot, over a private service binding.
+- `worker/src/nudges.js`: optional, owner only. Twice a day it asks the owner
+  about jobs their own projects are waiting on them for, and saves the reply
+  (tap, text or voice note) for that project to collect. `worker/nudges.sql`
+  is its separate database.
 - `worker/schema.sql`: the D1 database. `worker/migrations/`: changes to a live one.
-- `web/`: the public page, served as Worker static assets.
+- `web/`: the public page, packed into the Worker by `worker/bundle-web.mjs`.
 
 ## Run your own
 

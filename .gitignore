@@ -2,3 +2,4 @@ node_modules/
 .wrangler/
 .dev.vars
 web/version.json
+worker/src/web-files.js

@@ -132,7 +132,7 @@
           </svg>
           <div class="prose">
             <ul>
-              <li><b>Runtime:</b> a Cloudflare Worker (JavaScript), with a cron trigger every 5 minutes and an HTTPS webhook for Telegram. The page you are reading is served by the same Worker as static assets.</li>
+              <li><b>Runtime:</b> a Cloudflare Worker (JavaScript), with a cron trigger every 5 minutes and an HTTPS webhook for Telegram. The page you are reading is served by the same Worker.</li>
               <li><b>Mail:</b> the Gmail API with OAuth (scope <code>gmail.modify</code>: read, label, archive and send, never delete). Each inbox's refresh token is encrypted before it is stored.</li>
               <li><b>Sorting:</b> Anthropic's Claude Haiku 5.5, one call per email, at low effort.</li>
               <li><b>State:</b> Cloudflare D1 (SQLite). Notes about mail are pruned after 30 days.</li>
