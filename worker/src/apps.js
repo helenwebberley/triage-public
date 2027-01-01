@@ -11,6 +11,7 @@
 import { esc } from "./mail.js";
 import { scrub } from "./suggest.js";
 import { send } from "./telegram.js";
+import { nudgeEnv } from "./nudgebot.js";
 
 export const PER_DAY = 40; // for all apps together, so a runaway app cannot flood the chat
 
@@ -39,7 +40,7 @@ export async function tellOwner(env, note, at = new Date()) {
        RETURNING value`,
     ).bind(day, PER_DAY).first();
     if (!took) return { sent: false, why: "limit" };
-    await send(env, owner.chat_id, html);
+    await send(await nudgeEnv(env), owner.chat_id, html);
     return { sent: true };
   } catch (e) {
     console.error("app note", e.message);

@@ -21,6 +21,14 @@ const MAX_TEXT = 2000;
 const MAX_VOICE_SECONDS = 600;
 const WHISPER = "@cf/openai/whisper-large-v3-turbo";
 
+export const HELP_NUDGES = `
+
+👋 Nudges: what your projects are waiting on you for.
+Reply to one by text or voice note, and I save it for that project.
+Send "Project name: your idea" and I save it as a new idea.
+/nudges: what is waiting, and when nudges come
+nudges 8am 7pm, or nudges London: change the times or time zone`;
+
 const one = (env, sql, ...args) => env.NUDGES.prepare(sql).bind(...args).first();
 const all = async (env, sql, ...args) => (await env.NUDGES.prepare(sql).bind(...args).all()).results;
 const run = (env, sql, ...args) => env.NUDGES.prepare(sql).bind(...args).run();
@@ -298,7 +306,7 @@ export async function onNudgeTap(env, chatId, cb) {
     if (job.status === "waiting") return tg.answer(env, cb.id, "Already undone");
     const gone = await run(env, "DELETE FROM answers WHERE job_id = ? AND kind IN ('done', 'dropped') AND taken_at IS NULL", id);
     if (!gone.meta.changes) return tg.answer(env, cb.id, "Too late to undo: the project has already picked it up");
-    await run(env, "UPDATE jobs SET status = 'waiting' WHERE id = ? AND status IN ('done', 'dropped')", id);
+    await run(env, "UPDATE jobs SET status = 'waiting', nudges = test WHERE id = ? AND status IN ('done', 'dropped')", id);
     const { tz } = await schedule(env);
     const again = render({ ...job, nudges: 0, asked_drop: 0 }, job.name, tz, Date.now());
     await tg.edit(env, chatId, msgId, again.html, again.rows);
@@ -353,7 +361,8 @@ async function saveReply(env, chatId, job, m) {
   const button = job.status === "waiting" && BUTTON_WORDS.find(([re]) => re.test(plain(said.text)))?.[1];
   if (button) {
     const { line, rows } = await act(env, job, button);
-    return tg.send(env, chatId, `<b>${esc(job.name)}</b>: ${line}`, rows);
+    const told = await tg.send(env, chatId, `<b>${esc(job.name)}</b>: ${line}`, rows);
+    return run(env, "INSERT OR REPLACE INTO sent (message_id, job_id) VALUES (?, ?)", told.message_id, job.id);
   }
   if (looksSecret(said.text)) return tg.send(env, chatId, SECRET_REPLY);
   await env.NUDGES.batch([
@@ -567,8 +576,18 @@ export async function onNudgeMessage(env, chatId, m, { drafting = false } = {}) 
       return true;
     }
     if (/^(help|hello|hi|hey|status|menu)$/.test(small)) return false; // the help text
-    if (/^(ok|okay|thanks|thank you|thx|great|yes|no|cool|👍)$/.test(small) && !to) {
+    if (/^(what can you do|how (do|does|can) (i|this|it|you)\b.*)$/.test(small)) return false;
+    if (/^(ok|okay|thanks|thank you|thx|great|yes|no|cool|👍|good (morning|evening|night)|never ?mind)$/.test(small) && !to) {
       await tg.send(env, chatId, "👍 To answer a nudge, use Telegram's Reply on it, so I know which one you mean.");
+      return true;
+    }
+    if (!to && BUTTON_WORDS.some(([re]) => re.test(small))) {
+      await tg.send(env, chatId, "Which nudge do you mean? Tap the button under it, or use Telegram's Reply on it and say that again.");
+      return true;
+    }
+    // Times or a place, but not in words parseSettings is sure of.
+    if (!to && !parseSettings(text) && !matchProject(text, await projects(env)) && (/^(and |at |\d{1,2}([:.]\d\d)? ?(am|pm) ?)+$/.test(small) || /\b(send|change|move|turn) (them|it|these|nudges|the times?|to)\b/.test(small))) {
+      await tg.send(env, chatId, "To change when nudges come, send <b>nudges 8am 7pm</b>, or <b>nudges London</b>. To pause or restart them, send <b>nudges off</b> or <b>nudges on</b>. If that was an idea, start it with the project's name.");
       return true;
     }
     if (/^(stop|pause|undo|cancel)$/.test(small) && !to) {
@@ -583,7 +602,7 @@ export async function onNudgeMessage(env, chatId, m, { drafting = false } = {}) 
   }
   const naming = to && text && (await projects(env)).some((p) => squash(p.name) === squash(text));
   if (to && !naming) {
-    await tg.send(env, chatId, "That message is not a nudge, so I have not saved your reply. For an email, tap ↩️ Reply under it.");
+    await tg.send(env, chatId, "That message is not a nudge, so I have not saved your reply. To send an idea, type it without using Reply. For an email, tap ↩️ Reply under it in Triage.");
     return true;
   }
   if (!text && !m.voice) return false;

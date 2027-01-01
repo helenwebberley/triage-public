@@ -19,7 +19,8 @@ import { buildForward, buildReply, pickSender } from "./forward.js";
 import { suggestReply } from "./suggest.js";
 import { NOTE_KEY, sendOwnerNote } from "./note.js";
 import { tellOwner } from "./apps.js";
-import { onNudgeMessage, onNudgeTap, sendNudges } from "./nudges.js";
+import { HELP_NUDGES, onNudgeMessage, onNudgeTap, sendNudges } from "./nudges.js";
+import { finishNudgeBot, nudgeBotName, nudgeEnv, onManagedBot, onNudgeBotUpdate, openButton } from "./nudgebot.js";
 import { getSetting, setSetting } from "./settings.js";
 import { servePage } from "./web.js";
 import * as tg from "./telegram.js";
@@ -480,7 +481,8 @@ async function sendDigest(env, u) {
     if (fyi.length > 20) lines.push(`…and ${fyi.length - 20} older ones.`);
   }
   if (!rows.length) lines.push("", "Nothing new since the last one.");
-  await tg.send(env, u.chatId, lines.join("\n"));
+  // Silent, like the questions below: an email that needs them already buzzed.
+  await tg.send(env, u.chatId, lines.join("\n"), undefined, { quiet: true });
   await run(
     env,
     "UPDATE messages SET in_digest = 1 WHERE in_digest = 0 AND category != 'needs_you' AND account_id IN (SELECT id FROM accounts WHERE user_id = ?)",
@@ -503,7 +505,7 @@ async function sendDigest(env, u) {
     const name = s.name ? `${esc(s.name)} &lt;${esc(s.addr)}&gt;` : esc(s.addr);
     const html = `📰 ${name}\n${esc(s.label || "")} · ${s.n} recently · latest: <i>${esc(s.latest || "")}</i>`;
     const first = s.unsub ? { text: "Unsubscribe", callback_data: `u:${s.id}` } : { text: "Mute", callback_data: `m:${s.id}` };
-    await tg.send(env, u.chatId, html, [[first, { text: "Keep", callback_data: `k:${s.id}` }]]);
+    await tg.send(env, u.chatId, html, [[first, { text: "Keep", callback_data: `k:${s.id}` }]], { quiet: true });
     await run(env, "UPDATE senders SET asked_ms = ? WHERE id = ?", now(), s.id);
   }
 }
@@ -511,13 +513,13 @@ async function sendDigest(env, u) {
 // ---------- the cron ----------
 
 // Bump when the bot's commands change, so the next run re-registers them.
-const BOT_SETUP = "6";
+const BOT_SETUP = "7";
 
 async function tick(env) {
   if (!env.TELEGRAM_BOT_TOKEN) return; // deployed before its secrets: nothing to do yet
   if ((await getSetting(env, "bot_setup")) !== `${env.PUBLIC_URL}|${BOT_SETUP}`) {
     await tg.setWebhook(env);
-    await tg.setCommands(env, (await ownerUser(env))?.chat_id);
+    await tg.setCommands(env, (await ownerUser(env))?.chat_id, { nudges: !(await nudgeBotName(env)) });
     await setSetting(env, "bot_setup", `${env.PUBLIC_URL}|${BOT_SETUP}`);
   }
 
@@ -531,7 +533,8 @@ async function tick(env) {
       const u = await person(env, user);
       if (u.owner) {
         try {
-          await sendNudges(env, u.chatId); // first, so slow mail never makes them late
+          await finishNudgeBot(env, user);
+          await sendNudges(await nudgeEnv(env), u.chatId); // first, so slow mail never makes them late
         } catch (e) {
           console.error("nudges", e.message);
         }
@@ -561,7 +564,7 @@ async function tick(env) {
             now: now(),
             read: () => getSetting(env, NOTE_KEY),
             remove: (value) => run(env, "DELETE FROM settings WHERE key = ? AND value = ?", NOTE_KEY, value),
-            send: (html, buttons) => tg.send(env, u.chatId, html, buttons),
+            send: async (html, buttons) => tg.send(await nudgeEnv(env), u.chatId, html, buttons),
           });
         } catch (e) {
           console.error("note", e.message); // tried again on the next run
@@ -592,7 +595,10 @@ async function onCallback(env, u, cb) {
     return tg.answer(env, cb.id, "Done");
   }
 
-  if ((kind === "nd" || kind === "ni") && u.owner && env.NUDGES) return onNudgeTap(env, chatId, cb);
+  if ((kind === "nd" || kind === "ni") && u.owner && env.NUDGES) {
+    if (await nudgeBotName(env)) return tg.answer(env, cb.id, "Nudges has its own chat now: please answer there");
+    return onNudgeTap(env, chatId, cb);
+  }
   if (kind === "r" || kind === "f" || kind === "w") return startDraft(env, u, cb, kind, arg, cb.data.split(":").slice(2).join(":"));
   if (kind === "ru") return useSuggestion(env, u, cb);
   if (kind === "fm") return forwardToRemembered(env, u, cb, Number(arg));
@@ -989,15 +995,7 @@ const HELP_TOP = `I watch your inboxes and only bother you about what needs you.
 /mode watch: I sort and tell you, but never touch your mailbox on my own
 /mode act: I also archive newsletters and junk`;
 
-const HELP_NUDGES = `
-
-👋 Nudges: what your projects are waiting on you for.
-Reply to one by text or voice note, and I save it for that project.
-Send "Project name: your idea" and I save it as a new idea.
-/nudges: what is waiting, and when nudges come
-nudges 8am 7pm, or nudges London: change the times or time zone`;
-
-const helpOwner = (env) => `${HELP_TOP}${env.NUDGES ? `${HELP_NUDGES}\n` : ""}
+const helpOwner = (env, moved) => `${HELP_TOP}${moved ? `\n\n👋 Nudges and ideas for your projects: @${moved}\n` : env.NUDGES ? `${HELP_NUDGES}\n` : ""}
 /connect HW Gmail: connect a Google inbox
 /connect iCloud you@icloud.com: connect iCloud
 /disconnect HW Gmail: disconnect one and delete what I hold for it
@@ -1109,8 +1107,10 @@ async function onMessage(env, u, m) {
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(" ");
 
-  // The owner's nudges, their replies and new ideas (decision 25).
-  if (u.owner && env.NUDGES) {
+  // The owner's nudges, their replies and new ideas (decision 25), until they
+  // have a bot of their own (decision 27).
+  const moved = u.owner && env.NUDGES ? await nudgeBotName(env) : null;
+  if (u.owner && env.NUDGES && !moved) {
     const drafting = (await liveDraft(env, u))?.stage === "text";
     try {
       if (await onNudgeMessage(env, chatId, m, { drafting })) return;
@@ -1160,7 +1160,7 @@ async function onMessage(env, u, m) {
 
   if (u.owner && ["/invite", "/guests", "/remove"].includes(cmd)) return onOwnerCommand(env, u, cmd, arg);
 
-  if (cmd === "/status") {
+  if (cmd === "/status" || (moved && /^status$/i.test(text))) {
     const accts = await accountsOf(env, u);
     const lines = [`Mode: <b>${u.user.mode}</b>`, ""];
     for (const a of accts) {
@@ -1226,7 +1226,11 @@ async function onMessage(env, u, m) {
       [{ text: `Connect ${arg}`, url: gmail.authUrl(env, state) }],
     ]);
   }
-  return tg.send(env, chatId, u.owner ? helpOwner(env) : HELP_GUEST);
+  if (moved && !/^\/?(help|start|hello|hi|hey|menu)$/i.test(text)) {
+    const words = m.voice || (text && !text.startsWith("/") && !/^(ok(ay)?|thanks?( you)?|great|yes|no)[.!]*$/i.test(text));
+    return tg.send(env, chatId, `${words ? "Not saved: this" : "This"} chat is just for email now. For your projects, open Nudges.`, openButton(moved));
+  }
+  return tg.send(env, chatId, u.owner ? helpOwner(env, moved) : HELP_GUEST);
 }
 
 // Someone with no row yet. Two ways in: Helen's one-time pairing code (only while
@@ -1315,6 +1319,7 @@ async function answerRequest(env, u, cb, yes, id) {
 }
 
 async function onTelegram(env, update) {
+  if (update.managed_bot) return onManagedBot(env, await ownerUser(env), update.managed_bot);
   const m = update.message;
   const cb = update.callback_query;
   const chat = m?.chat || cb?.message?.chat;
@@ -1382,11 +1387,13 @@ export default {
     // links /privacy, which is a section of that page.
     if (url.pathname === "/privacy") return Response.redirect(`${env.PUBLIC_URL}/#privacy`, 301);
 
-    if (url.pathname === "/telegram" && request.method === "POST") {
+    const forNudges = url.pathname === "/telegram/nudges";
+    if ((url.pathname === "/telegram" || forNudges) && request.method === "POST") {
       if (request.headers.get("x-telegram-bot-api-secret-token") !== env.TELEGRAM_WEBHOOK_SECRET) return new Response("no", { status: 401 });
       const update = await request.json();
       // Answer Telegram at once; an unsubscribe can take a few seconds.
-      ctx.waitUntil(onTelegram(env, update).catch((e) => console.error("telegram", e.message)));
+      const handled = forNudges ? ownerUser(env).then((owner) => onNudgeBotUpdate(env, owner, update)) : onTelegram(env, update);
+      ctx.waitUntil(handled.catch((e) => console.error("telegram", e.message)));
       return new Response("ok");
     }
 

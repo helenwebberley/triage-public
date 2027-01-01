@@ -56,12 +56,39 @@ export function setWebhook(env) {
   return api(env, "setWebhook", {
     url: `${env.PUBLIC_URL}/telegram`,
     secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+    allowed_updates: ["message", "callback_query", "managed_bot"],
+  });
+}
+
+// The owner's second bot (src/nudgebot.js), called with its own token. It gets an
+// address of its own, so the two chats can never be mixed up.
+export function setNudgeWebhook(env) {
+  return api(env, "setWebhook", {
+    url: `${env.PUBLIC_URL}/telegram/nudges`,
+    secret_token: env.TELEGRAM_WEBHOOK_SECRET,
     allowed_updates: ["message", "callback_query"],
   });
 }
 
+export const deleteWebhook = (env) => api(env, "deleteWebhook", {});
+
+export function setNudgeCommands(env) {
+  return api(env, "setMyCommands", {
+    commands: [
+      { command: "nudges", description: "What your projects are waiting on you for" },
+      { command: "help", description: "What I do" },
+    ],
+  });
+}
+
+// The token of a bot the owner made under this one.
+export function managedToken(env, botId) {
+  return api(env, "getManagedBotToken", { user_id: botId });
+}
+
 // ownerChat: the owner's own menu has their extra commands too.
-export async function setCommands(env, ownerChat) {
+// nudges: false once they have a bot of their own.
+export async function setCommands(env, ownerChat, { nudges = true } = {}) {
   const commands = [
     { command: "status", description: "What is connected and when it last checked" },
     { command: "digest", description: "Send the digest now" },
@@ -77,8 +104,8 @@ export async function setCommands(env, ownerChat) {
   ];
   await api(env, "setMyCommands", { commands });
   if (!ownerChat || !env.NUDGES) return;
-  const nudges = { command: "nudges", description: "What your projects are waiting on you for" };
-  await api(env, "setMyCommands", { commands: [nudges, ...commands], scope: { type: "chat", chat_id: ownerChat } });
+  const extra = nudges ? [{ command: "nudges", description: "What your projects are waiting on you for" }] : [];
+  await api(env, "setMyCommands", { commands: [...extra, ...commands], scope: { type: "chat", chat_id: ownerChat } });
 }
 
 // The bot's own username, for building invite links.

@@ -39,6 +39,9 @@ exactly what runs.
   unsubscribing, talking.
 - `worker/src/apps.js`: lets the owner's other Workers send the owner a short
   note through this bot, over a private service binding.
+- `worker/src/nudgebot.js`: optional, owner only. A second bot for nudges and app
+  notes, so the first is only about email. Turn on Bot Management Mode for your
+  bot in @BotFather, open `https://t.me/newbot/YourBot/your_nudges_bot`, press Start.
 - `worker/src/nudges.js`: optional, owner only. Twice a day it asks the owner
   about jobs their own projects are waiting on them for, and saves the reply
   (tap, text or voice note) for that project to collect. `worker/nudges.sql`

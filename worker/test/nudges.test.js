@@ -332,3 +332,26 @@ test("typing a project's name answers which project", async (t) => {
   await s.say("Word Games and Garden App: bigger text");
   assert.equal(s.answers()[1].project, null);
 });
+
+test("everyday words are not taken for ideas", async (t) => {
+  const s = setup(t);
+  for (const m of ["done", "tomorrow", "never mind", "good morning", "8am and 7pm", "can you send them at 8am instead", "turn them back on"]) assert.equal(await s.say(m), true, m);
+  assert.equal(await s.say("How do I change the times?"), false, "the help text");
+  assert.deepEqual(s.answers(), []);
+  await s.say("Garden App: send them a map at 8am");
+  assert.equal(s.answers()[0].text, "send them a map at 8am");
+});
+
+test("undoing a test nudge does not send it again, and its confirmation takes a reply", async (t) => {
+  const s = setup(t);
+  const id = s.job({ test: 1 });
+  await sendNudges(s.env, CHAT);
+  const sent = () => s.env.NUDGES.db.prepare("SELECT max(message_id) AS m FROM sent").get().m;
+  const first = sent();
+  await s.say({ text: "done", reply_to_message: { message_id: first } });
+  assert.ok(sent() > first);
+  await s.tap(`nd:u:${id}`, sent());
+  assert.equal(await sendNudges(s.env, CHAT), 0);
+  await s.say({ text: "blue", reply_to_message: { message_id: sent() } });
+  assert.equal(s.answers().at(-1).text, "blue");
+});
