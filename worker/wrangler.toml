@@ -64,3 +64,11 @@ database_id = "your-d1-database-id"
 # [[routes]]
 # pattern = "triage.example.com"
 # custom_domain = true
+
+# Optional, owner only: photos sent to the bot go to another Worker of yours that
+# has the four methods listed at the top of src/photos.js. Also set
+# PHOTOS_NAME and PHOTOS_URL above.
+# [[services]]
+# binding = "PHOTOS"
+# service = "your-photo-app"
+# entrypoint = "YourEntrypoint"

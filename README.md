@@ -46,6 +46,8 @@ exactly what runs.
   about jobs their own projects are waiting on them for, and saves the reply
   (tap, text or voice note) for that project to collect. `worker/nudges.sql`
   is its separate database.
+- `worker/src/photos.js`: optional, owner only. Photos sent to the bot go into another
+  of the owner's apps over a private service binding, then it asks where they were taken.
 - `worker/schema.sql`: the D1 database. `worker/migrations/`: changes to a live one.
 - `web/`: the public page, packed into the Worker by `worker/bundle-web.mjs`.
 

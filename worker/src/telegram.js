@@ -14,8 +14,9 @@ const api = (env, method, body) =>
     return j.result;
   });
 
-// quiet: arrives without a sound or buzz.
-export function send(env, chatId, html, buttons, { quiet = false } = {}) {
+// quiet: arrives without a sound or buzz. reply: opens the keyboard for an
+// answer, with these words as the hint.
+export function send(env, chatId, html, buttons, { quiet = false, reply } = {}) {
   return api(env, "sendMessage", {
     chat_id: chatId,
     text: html,
@@ -23,16 +24,22 @@ export function send(env, chatId, html, buttons, { quiet = false } = {}) {
     link_preview_options: { is_disabled: true },
     disable_notification: quiet,
     ...(buttons ? { reply_markup: { inline_keyboard: buttons } } : {}),
+    ...(reply ? { reply_markup: { force_reply: true, input_field_placeholder: reply } } : {}),
   });
 }
 
 // A file someone sent the bot, such as a voice note. The address holds the bot
 // token, so it never appears in an error.
 export async function download(env, fileId) {
+  return (await openFile(env, fileId)).arrayBuffer();
+}
+
+// The same as a response, for passing on without holding it all in memory.
+export async function openFile(env, fileId) {
   const file = await api(env, "getFile", { file_id: fileId });
   const r = await fetch(`${env.TELEGRAM_API || "https://api.telegram.org"}/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.file_path}`).catch(() => null);
   if (!r?.ok) throw new Error(`telegram file: ${r ? r.status : "unreachable"}`);
-  return r.arrayBuffer();
+  return r;
 }
 
 export function edit(env, chatId, messageId, html, buttons) {

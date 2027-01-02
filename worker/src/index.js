@@ -19,8 +19,9 @@ import { buildForward, buildReply, pickSender } from "./forward.js";
 import { suggestReply } from "./suggest.js";
 import { NOTE_KEY, sendOwnerNote } from "./note.js";
 import { tellOwner } from "./apps.js";
-import { HELP_NUDGES, onNudgeMessage, onNudgeTap, sendNudges } from "./nudges.js";
+import { HELP_NUDGES, meansNudges, onNudgeMessage, onNudgeTap, sendNudges } from "./nudges.js";
 import { finishNudgeBot, nudgeBotName, nudgeEnv, onManagedBot, onNudgeBotUpdate, openButton } from "./nudgebot.js";
+import { finishPhotos, onPhoto, onPhotoTap, onPlaceTyped } from "./photos.js";
 import { getSetting, setSetting } from "./settings.js";
 import { servePage } from "./web.js";
 import * as tg from "./telegram.js";
@@ -538,6 +539,11 @@ async function tick(env) {
         } catch (e) {
           console.error("nudges", e.message);
         }
+        try {
+          await finishPhotos(await nudgeEnv(env), u.chatId, (await nudgeBotName(env)) ? "nudges" : "main");
+        } catch (e) {
+          console.error("photos", e.message);
+        }
       }
       const accounts = await accountsOf(env, u);
       if (u.owner) await rescue(env, u, accounts);
@@ -599,6 +605,7 @@ async function onCallback(env, u, cb) {
     if (await nudgeBotName(env)) return tg.answer(env, cb.id, "Nudges has its own chat now: please answer there");
     return onNudgeTap(env, chatId, cb);
   }
+  if (kind === "ph" && u.owner) return onPhotoTap(env, chatId, cb);
   if (kind === "r" || kind === "f" || kind === "w") return startDraft(env, u, cb, kind, arg, cb.data.split(":").slice(2).join(":"));
   if (kind === "ru") return useSuggestion(env, u, cb);
   if (kind === "fm") return forwardToRemembered(env, u, cb, Number(arg));
@@ -1106,6 +1113,19 @@ async function onMessage(env, u, m) {
   const text = (m.text || "").trim();
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(" ");
+
+  // The owner's photos go to another app, and the answer to "where?" follows
+  // (decision 28). Words typed part way through an email belong to the email.
+  if (u.owner && env.PHOTOS) {
+    try {
+      if (await onPhoto(env, chatId, "main", m)) return;
+      const writing = !m.reply_to_message && (await liveDraft(env, u));
+      if (!writing && (await onPlaceTyped(env, chatId, "main", m, { taken: (words) => !!env.NUDGES && meansNudges(env, words) }))) return;
+    } catch (e) {
+      console.error("photos", e.message);
+      return tg.send(env, chatId, "⚠️ Something went wrong with that. Please send it again in a few minutes.");
+    }
+  }
 
   // The owner's nudges, their replies and new ideas (decision 25), until they
   // have a bot of their own (decision 27).

@@ -500,6 +500,11 @@ export function parseSettings(text) {
   return { ...(times.length ? { times } : {}), ...(tz ? { tz } : {}) };
 }
 
+// Whether a few typed words are about nudges or an idea for a project, so that
+// they are not taken for something else (src/photos.js).
+export const meansNudges = async (env, text) =>
+  /^nudges?\b|^what('|’)?s waiting/i.test(text) || !!parseSettings(text) || !!matchProject(text, await projects(env)) || (await projects(env)).some((p) => squash(p.name) === squash(text));
+
 async function onSettings(env, chatId, want) {
   if (want.problem) return tg.send(env, chatId, esc(want.problem));
   if (want.off !== undefined) {

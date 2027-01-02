@@ -11,7 +11,8 @@ import { esc } from "./mail.js";
 import * as tg from "./telegram.js";
 import { seal, unseal } from "./seal.js";
 import { getSetting, setSetting } from "./settings.js";
-import { HELP_NUDGES, onNudgeMessage, onNudgeTap } from "./nudges.js";
+import { HELP_NUDGES, meansNudges, onNudgeMessage, onNudgeTap } from "./nudges.js";
+import { onPhoto, onPhotoTap, onPlaceTyped } from "./photos.js";
 
 // { id, username, token (sealed, once fetched), ready, on }. ready: its webhook
 // is set. on: the owner has pressed Start, so it may write to them.
@@ -76,9 +77,11 @@ export async function finishNudgeBot(env, owner) {
   if (!bot.on) await tg.send(env, owner.chat_id, "✅ Your Nudges bot is ready. Open it and press <b>Start</b>.", openButton(bot.username));
 }
 
-const help = `<b>This is your Nudges chat.</b> Email stays in Triage.${HELP_NUDGES}
+const help = (env) => `<b>This is your Nudges chat.</b> Email stays in Triage.${HELP_NUDGES}
 
-Notes from your other apps come here too.`;
+Notes from your other apps come here too.${env.PHOTOS ? `
+
+📸 Send or forward photos and videos here and I add them to ${esc(env.PHOTOS_NAME)}, then ask where they were taken.` : ""}`;
 
 const FIRST_TEST = "\n\n🧪 A test nudge will arrive within five minutes. Please reply to it.";
 
@@ -101,18 +104,21 @@ export async function onNudgeBotUpdate(env, owner, update) {
     await env.NUDGES.prepare("UPDATE jobs SET nudges = 0, asked_drop = 0 WHERE status = 'waiting'").run();
     const test = await env.NUDGES.prepare("SELECT 1 FROM jobs WHERE test = 1 AND status = 'waiting'").first();
     await tg.setCommands(env, chatId, { nudges: false }).catch((e) => console.error("commands", e.message));
-    await tg.send(its, chatId, `${help}${test ? FIRST_TEST : ""}`);
+    await tg.send(its, chatId, `${help(env)}${test ? FIRST_TEST : ""}`);
     if (/^\/start\b/.test(m?.text || "")) return;
   }
   if (cb) {
     if (/^n[di]:/.test(cb.data || "")) return onNudgeTap(its, chatId, cb);
+    if (/^ph:/.test(cb.data || "")) return onPhotoTap(its, chatId, cb);
     return tg.answer(its, cb.id, "Not sure what that was");
   }
   try {
+    if (await onPhoto(its, chatId, "nudges", m)) return;
+    if (await onPlaceTyped(its, chatId, "nudges", m, { taken: (text) => meansNudges(its, text) })) return;
     if (await onNudgeMessage(its, chatId, m)) return;
   } catch (e) {
     console.error("nudge message", e.message);
     return tg.send(its, chatId, "⚠️ Something went wrong, so that may not be saved. Please send it again in a few minutes.");
   }
-  return tg.send(its, chatId, help);
+  return tg.send(its, chatId, help(env));
 }
